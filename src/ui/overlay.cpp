@@ -219,9 +219,14 @@ static LRESULT CALLBACK MsgHook(int code, WPARAM wp, LPARAM lp)
 
 static void NotifyDeviceLost()
 {
+	if (g_background) {
+		g_background->Release();
+		g_background = nullptr;
+	}
 	RenderOnLostDevice();
 	MaterialFontCachePurge();
 }
+
 
 static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -675,6 +680,9 @@ static void OnFrame(IDirect3DDevice9 *device)
 		return;
 	}
 	if (!InitImGui(device)) return;
+	if (!g_background)
+		g_background = LoadResourceTexture(IDR_BACKGROUND, g_backgroundW, g_backgroundH);
+
 	if (g_ui.language == 1 && !g_cjkLoaded) {
 		g_overlayStage = "imgui.reload_cjk";
 		RenderShutdown();
@@ -905,7 +913,35 @@ static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *p
 	HookedVt *entry = vt ? FindVt(vt) : nullptr;
 	Reset_t orig = entry ? entry->origReset : nullptr;
 	if (!orig) return D3DERR_INVALIDCALL;
+
 	HRESULT hr = orig(dev, pp);
+
+	// Если прокси/игра передали кривые параметры при Alt+Tab или смене монитора (0x8876086C):
+	if (hr == D3DERR_INVALIDCALL && pp) {
+		D3DPRESENT_PARAMETERS fixed = *pp;
+		if (fixed.Windowed) {
+			fixed.FullScreen_RefreshRateInHz = 0;
+			fixed.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+		}
+		if (fixed.BackBufferWidth == 0 || fixed.BackBufferHeight == 0) {
+			RECT rc = {};
+			HWND target = fixed.hDeviceWindow ? fixed.hDeviceWindow : g_window;
+			if (target && GetClientRect(target, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+				fixed.BackBufferWidth = rc.right - rc.left;
+				fixed.BackBufferHeight = rc.bottom - rc.top;
+			} else {
+				fixed.BackBufferWidth = 800;
+				fixed.BackBufferHeight = 600;
+			}
+		}
+		HRESULT retryHr = orig(dev, &fixed);
+		if (SUCCEEDED(retryHr)) {
+			*pp = fixed;
+			hr = retryHr;
+			Log("Menu: IDirect3DDevice9::Reset(%p) recovered from D3DERR_INVALIDCALL", dev);
+		}
+	}
+
 	if (SUCCEEDED(hr)) {
 		++g_resetEpoch;
 	} else {
@@ -919,6 +955,7 @@ static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *p
 		EnsureRealHooks(dev, g_singleHook, true);
 	return hr;
 }
+
 
 static HRESULT __stdcall hkPresent(IDirect3DDevice9 *dev, const RECT *a, const RECT *b, HWND w, const RGNDATA *r)
 {
